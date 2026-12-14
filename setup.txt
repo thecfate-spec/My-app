@@ -1,0 +1,362 @@
+mkdir -p .
+cat > settings.gradle.kts <<'__END__'
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = "BurstMerge"
+include(":app")
+__END__
+mkdir -p .
+cat > build.gradle.kts <<'__END__'
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+__END__
+mkdir -p .
+cat > gradle.properties <<'__END__'
+android.useAndroidX=true
+org.gradle.jvmargs=-Xmx3g
+__END__
+mkdir -p app
+cat > app/build.gradle.kts <<'__END__'
+plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+android {
+    namespace = "com.example.burst"
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "com.example.burst"
+        minSdk = 24; targetSdk = 34; versionCode = 1; versionName = "1.0"
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+    }
+    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = "17" }
+}
+dependencies {
+    val cx = "1.3.4"
+    implementation("androidx.camera:camera-camera2:$cx")
+    implementation("androidx.camera:camera-lifecycle:$cx")
+    implementation("androidx.camera:camera-view:$cx")
+    implementation("androidx.activity:activity-ktx:1.9.0")
+    implementation("org.opencv:opencv:4.10.0")
+}
+__END__
+mkdir -p app/src/main
+cat > app/src/main/AndroidManifest.xml <<'__END__'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="android.hardware.camera" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+    <application android:label="Burst Merge" android:largeHeap="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+__END__
+mkdir -p app/src/main/java/com/example/burst
+cat > app/src/main/java/com/example/burst/Merger.kt <<'__END__'
+package com.example.burst
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import org.opencv.android.Utils
+import org.opencv.calib3d.Calib3d
+import org.opencv.core.*
+import org.opencv.features2d.BFMatcher
+import org.opencv.features2d.ORB
+import org.opencv.imgproc.Imgproc
+import kotlin.math.hypot
+import kotlin.math.min
+
+class Frame(val jpeg: ByteArray, val rotation: Int)
+class Result(val bitmap: Bitmap, val used: Int, val total: Int)
+
+object Merger {
+    private fun decode(f: Frame): Mat {
+        var b = BitmapFactory.decodeByteArray(f.jpeg, 0, f.jpeg.size)
+        // Cap the long side at 2000 px to limit memory
+        val s = min(1f, 2000f / maxOf(b.width, b.height))
+        val m = Matrix().apply { postScale(s, s); postRotate(f.rotation.toFloat()) }
+        b = Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
+        val rgba = Mat(); Utils.bitmapToMat(b, rgba)
+        val rgb = Mat(); Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
+        rgba.release()
+        return rgb
+    }
+
+    private fun smallGray(rgb: Mat, s: Double): Mat {
+        val g = Mat(); Imgproc.cvtColor(rgb, g, Imgproc.COLOR_RGB2GRAY)
+        Imgproc.resize(g, g, Size(), s, s, Imgproc.INTER_AREA)
+        return g
+    }
+
+    // Variance of the Laplacian (2nd derivative): blur removes edges, so variance drops
+    private fun sharpness(g: Mat): Double {
+        val lap = Mat(); Imgproc.Laplacian(g, lap, CvType.CV_64F)
+        val mean = MatOfDouble(); val sd = MatOfDouble()
+        Core.meanStdDev(lap, mean, sd)
+        lap.release()
+        return sd.toArray()[0].let { it * it }
+    }
+
+    private fun scale(k: Double) = Mat.eye(3, 3, CvType.CV_64F).apply { put(0, 0, k); put(1, 1, k) }
+    private fun mul(a: Mat, b: Mat) = Mat().also { Core.gemm(a, b, 1.0, Mat(), 0.0, it) }
+
+    fun merge(frames: List<Frame>, up: Double, robust: Boolean, status: (String) -> Unit): Result {
+        status("Aligning…")
+        val first = decode(frames[0])
+        val s = min(1.0, 800.0 / maxOf(first.width(), first.height()))
+        first.release()
+        val scores = frames.map { val m = decode(it); val g = smallGray(m, s); m.release(); sharpness(g).also { g.release() } }
+        val refIndex = scores.indices.maxByOrNull { scores[it] }!!
+        val ref = decode(frames[refIndex])
+        val refGray = smallGray(ref, s)
+        val orb = ORB.create(1500)
+        val refKp = MatOfKeyPoint(); val refDesc = Mat()
+        orb.detectAndCompute(refGray, Mat(), refKp, refDesc)
+        val refPts = refKp.toArray()
+
+        val size = Size(ref.width() * up, ref.height() * up)
+        val refUp = Mat(); Imgproc.resize(ref, refUp, size, 0.0, 0.0, Imgproc.INTER_CUBIC)
+        val sum = Mat.zeros(size, CvType.CV_32FC3)
+        val weight = Mat.zeros(size, CvType.CV_32FC1)
+        Imgproc.accumulate(refUp, sum)
+        Core.add(weight, Scalar(1.0), weight)
+        var used = 1
+
+        for (i in frames.indices) {
+            // Skip the reference and frames much blurrier than the best one
+            if (i == refIndex || scores[i] < 0.5 * scores[refIndex]) continue
+            status("Merging ${i + 1}/${frames.size}…")
+            val img = decode(frames[i])
+            val gray = smallGray(img, s)
+            val kp = MatOfKeyPoint(); val desc = Mat()
+            orb.detectAndCompute(gray, Mat(), kp, desc)
+            gray.release()
+            if (desc.empty() || refDesc.empty()) { img.release(); continue }
+            val matches = MatOfDMatch()
+            BFMatcher.create(Core.NORM_HAMMING, true).match(desc, refDesc, matches)
+            val best = matches.toList().sortedBy { it.distance }.take(300)
+            if (best.size < 25) { img.release(); continue }
+            val pts = kp.toArray()
+            val src = MatOfPoint2f(*best.map { pts[it.queryIdx].pt }.toTypedArray())
+            val dst = MatOfPoint2f(*best.map { refPts[it.trainIdx].pt }.toTypedArray())
+            // Homography H: p_ref ~ H * p_frame. RANSAC ignores wrong matches
+            val inliers = Mat()
+            val h = Calib3d.findHomography(src, dst, Calib3d.RANSAC, 2.0, inliers)
+            if (h.empty() || Core.countNonZero(inliers) < 25) { img.release(); continue }
+            // H was found on small images: H_out = S(up) * S(1/s) * H * S(s)
+            // Sub-pixel offsets between frames fill in the finer output grid
+            val hOut = mul(mul(scale(up / s), h), scale(s))
+
+            // Reject if any corner moved more than 8% of the width
+            val w = img.width().toDouble(); val ht = img.height().toDouble()
+            val c = arrayOf(Point(0.0, 0.0), Point(w, 0.0), Point(w, ht), Point(0.0, ht))
+            val moved = MatOfPoint2f()
+            Core.perspectiveTransform(MatOfPoint2f(*c), moved, hOut)
+            val far = moved.toArray().withIndex().any {
+                hypot(it.value.x - c[it.index].x * up, it.value.y - c[it.index].y * up) > 0.08 * size.width
+            }
+            if (far) { img.release(); continue }
+
+            val warped = Mat()
+            Imgproc.warpPerspective(img, warped, hOut, size, Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE, Scalar(0.0))
+            val ones = Mat(img.size(), CvType.CV_8UC1, Scalar(255.0))
+            val mask = Mat()
+            Imgproc.warpPerspective(ones, mask, hOut, size, Imgproc.INTER_NEAREST)
+            if (robust) {
+                // Drop pixels that differ a lot from the reference (moving objects)
+                val diff = Mat(); Core.absdiff(warped, refUp, diff)
+                Imgproc.cvtColor(diff, diff, Imgproc.COLOR_RGB2GRAY)
+                Imgproc.threshold(diff, diff, 30.0, 255.0, Imgproc.THRESH_BINARY_INV)
+                Core.bitwise_and(mask, diff, mask)
+                diff.release()
+            }
+            Imgproc.accumulate(warped, sum, mask)
+            Core.add(weight, Scalar(1.0), weight, mask)
+            used++
+            listOf(img, warped, ones, mask).forEach { it.release() }
+        }
+
+        status("Finishing…")
+        refUp.release()
+        // Weighted mean: noise falls about as 1/sqrt(N)
+        val w3 = Mat(); Core.merge(listOf(weight, weight, weight), w3)
+        weight.release()
+        val out = Mat(); Core.divide(sum, w3, out, 1.0, CvType.CV_8UC3)
+        sum.release(); w3.release()
+        // Mild unsharp mask: out*1.5 - blur*0.5
+        val blur = Mat(); Imgproc.GaussianBlur(out, blur, Size(0.0, 0.0), up)
+        Core.addWeighted(out, 1.5, blur, -0.5, 0.0, out)
+        val bmp = Bitmap.createBitmap(out.width(), out.height(), Bitmap.Config.ARGB_8888)
+        Utils.matToBitmap(out, bmp)
+        listOf(out, blur, ref, refGray).forEach { it.release() }
+        return Result(bmp, used, frames.size)
+    }
+}
+__END__
+mkdir -p app/src/main/java/com/example/burst
+cat > app/src/main/java/com/example/burst/MainActivity.kt <<'__END__'
+package com.example.burst
+
+import android.Manifest
+import android.app.AlertDialog
+import android.content.ContentValues
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import android.provider.MediaStore
+import android.util.Size
+import android.view.Gravity
+import android.view.View
+import android.widget.*
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.*
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import org.opencv.android.OpenCVLoader
+import java.util.concurrent.Executors
+
+class MainActivity : ComponentActivity() {
+    private val worker = Executors.newSingleThreadExecutor()
+    private lateinit var preview: PreviewView
+    private lateinit var image: ImageView
+    private lateinit var status: TextView
+    private lateinit var cameraBar: LinearLayout
+    private lateinit var resultBar: LinearLayout
+    private var capture: ImageCapture? = null
+    private var result: Bitmap? = null
+    private val prefs by lazy { getSharedPreferences("s", MODE_PRIVATE) }
+
+    private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (it[Manifest.permission.CAMERA] == true) startCamera() else say("Camera permission is needed")
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        preview = PreviewView(this)
+        image = ImageView(this).apply { setBackgroundColor(Color.BLACK); visibility = View.GONE }
+        status = TextView(this).apply { setTextColor(Color.WHITE); textSize = 18f; setShadowLayer(6f, 0f, 0f, Color.BLACK); setPadding(32, 96, 32, 32) }
+        cameraBar = bar("Settings" to ::settings, "● SHUTTER" to ::shoot)
+        resultBar = bar("Retake" to ::retake, "Save" to ::save).apply { visibility = View.GONE }
+        setContentView(FrameLayout(this).apply {
+            addView(preview); addView(image); addView(status, FrameLayout.LayoutParams(-2, -2))
+            addView(cameraBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+            addView(resultBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        })
+        if (!OpenCVLoader.initLocal()) { say("OpenCV failed to load"); return }
+        val need = mutableListOf(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT < 29) need.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        permissions.launch(need.toTypedArray())
+    }
+
+    private fun bar(vararg buttons: Pair<String, () -> Unit>) = LinearLayout(this).apply {
+        setPadding(24, 24, 24, 72)
+        buttons.forEach { (label, action) ->
+            addView(Button(context).apply { text = label; setOnClickListener { action() } }, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+    }
+
+    private fun say(t: String) = runOnUiThread { status.text = t }
+    private fun busy(b: Boolean) { for (i in 0 until cameraBar.childCount) cameraBar.getChildAt(i).isEnabled = !b }
+
+    private fun startCamera() {
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            val view = Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
+            val res = ResolutionSelector.Builder().setResolutionStrategy(
+                ResolutionStrategy(Size(1600, 1200), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()
+            capture = ImageCapture.Builder().setResolutionSelector(res)
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
+            future.get().apply { unbindAll(); bindToLifecycle(this@MainActivity, CameraSelector.DEFAULT_BACK_CAMERA, view, capture) }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun shoot() {
+        if (capture == null) return
+        busy(true)
+        next(mutableListOf(), prefs.getInt("count", 8))
+    }
+
+    // Each shot starts when the previous one arrives
+    private fun next(frames: MutableList<Frame>, count: Int) {
+        say("Capturing ${frames.size + 1}/$count, hold still")
+        capture!!.takePicture(ContextCompat.getMainExecutor(this), object : ImageCapture.OnImageCapturedCallback() {
+            override fun onCaptureSuccess(p: ImageProxy) {
+                val buf = p.planes[0].buffer
+                val bytes = ByteArray(buf.remaining()).also { buf.get(it) }
+                frames.add(Frame(bytes, p.imageInfo.rotationDegrees))
+                p.close()
+                if (frames.size < count) next(frames, count) else process(frames)
+            }
+            override fun onError(e: ImageCaptureException) { busy(false); say("Capture failed: ${e.message}") }
+        })
+    }
+
+    private fun process(frames: List<Frame>) = worker.execute {
+        try {
+            val start = System.currentTimeMillis()
+            val r = Merger.merge(frames, prefs.getFloat("scale", 2f).toDouble(), prefs.getBoolean("robust", true), ::say)
+            val secs = (System.currentTimeMillis() - start) / 1000.0
+            runOnUiThread {
+                result = r.bitmap
+                image.setImageBitmap(r.bitmap); image.visibility = View.VISIBLE
+                cameraBar.visibility = View.GONE; resultBar.visibility = View.VISIBLE
+                say("${r.bitmap.width}×${r.bitmap.height}, merged ${r.used}/${r.total} in %.1f s".format(secs))
+            }
+        } catch (e: Throwable) {
+            runOnUiThread { busy(false); say("Merge failed: ${e.message}. Try scale 1x") }
+        }
+    }
+
+    private fun retake() {
+        image.setImageDrawable(null); image.visibility = View.GONE; result = null
+        resultBar.visibility = View.GONE; cameraBar.visibility = View.VISIBLE
+        busy(false); say("")
+    }
+
+    private fun save() {
+        val b = result ?: return
+        worker.execute {
+            try {
+                val v = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, "burst_${System.currentTimeMillis()}.jpg")
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                    if (Build.VERSION.SDK_INT >= 29) put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/BurstMerge")
+                }
+                val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v)!!
+                contentResolver.openOutputStream(uri)!!.use { b.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                say("Saved to gallery")
+            } catch (e: Exception) { say("Save failed: ${e.message}") }
+        }
+    }
+
+    private fun settings() {
+        fun group(labels: List<String>, selected: Int) = Spinner(this).apply {
+            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, labels); setSelection(selected)
+        }
+        val scales = listOf(1f, 1.5f, 2f)
+        val count = group((5..10).map { "$it shots" }, prefs.getInt("count", 8) - 5)
+        val scale = group(scales.map { "${it}x resolution" }, scales.indexOf(prefs.getFloat("scale", 2f)))
+        val mode = group(listOf("Average", "Robust (less ghosting)"), if (prefs.getBoolean("robust", true)) 1 else 0)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 24); addView(count); addView(scale); addView(mode) }
+        AlertDialog.Builder(this).setTitle("Settings").setView(box).setPositiveButton("OK") { _, _ ->
+            prefs.edit().putInt("count", count.selectedItemPosition + 5)
+                .putFloat("scale", scales[scale.selectedItemPosition])
+                .putBoolean("robust", mode.selectedItemPosition == 1).apply()
+        }.show()
+    }
+
+    override fun onDestroy() { super.onDestroy(); worker.shutdown() }
+}
+__END__
